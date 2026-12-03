@@ -416,6 +416,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "esplora-client"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23be31c97b2e505ac6af0d72a201caead71298a957639061a10314f6d4860cd7"
+dependencies = [
+ "bitcoin",
+ "hex-conservative",
+ "log",
+ "serde",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -846,6 +858,7 @@ dependencies = [
  "axum",
  "bitcoincore-rpc",
  "clap",
+ "esplora-client",
  "hex",
  "metrics",
  "metrics-exporter-prometheus",

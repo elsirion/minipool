@@ -195,6 +195,16 @@ else
     print_skip "could not fetch transaction"
 fi
 
+# Test /api/tx/:txid/raw (binary)
+print_test "/api/tx/:txid/raw (binary data)"
+curl -s "$MINIPOOL_URL/api/tx/$TEST_TXID/raw" > "$TMPDIR/minipool_tx.bin" 2>/dev/null
+curl -s "$BLOCKSTREAM_URL/api/tx/$TEST_TXID/raw" > "$TMPDIR/blockstream_tx.bin" 2>/dev/null
+if [ -s "$TMPDIR/minipool_tx.bin" ] && [ -s "$TMPDIR/blockstream_tx.bin" ]; then
+    compare_binary "tx raw" "$TMPDIR/minipool_tx.bin" "$TMPDIR/blockstream_tx.bin"
+else
+    print_skip "could not fetch raw transaction"
+fi
+
 # Test /api/tx/:txid/merkle-proof
 print_test "/api/tx/:txid/merkle-proof"
 minipool_proof=$(curl -s "$MINIPOOL_URL/api/tx/$TEST_TXID/merkle-proof" 2>/dev/null | jq -r '.block_height // empty')

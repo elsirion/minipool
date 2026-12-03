@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::net::SocketAddr;
 use std::str::FromStr;
@@ -15,17 +15,20 @@ use axum::{
     Json, Router,
 };
 use bitcoincore_rpc::bitcoin::{
-    consensus::deserialize, consensus::serialize, BlockHash, Transaction, Txid,
+    consensus::encode::deserialize_hex, consensus::serialize, Amount, BlockHash, Transaction,
+    TxOut, Txid,
 };
 use bitcoincore_rpc::{Auth, Client, RpcApi};
 use clap::Parser;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
 use self::metrics::track_metrics;
 
+#[cfg(test)]
+mod fixtures;
 mod metrics;
 
 /// Confirmation targets for fee estimation offered by mempool.space and blockstream.info
@@ -90,12 +93,25 @@ impl TxStatus {
         tx_info: &bitcoincore_rpc::json::GetRawTransactionResult,
         block_height: Option<u64>,
     ) -> Self {
-        if let Some(block_hash) = &tx_info.blockhash {
+        Self::new(
+            tx_info.blockhash.as_ref(),
+            block_height,
+            tx_info.blocktime.map(|t| t as u64),
+        )
+    }
+
+    /// Build TxStatus from the block the transaction was confirmed in, if any
+    fn new(
+        block_hash: Option<&BlockHash>,
+        block_height: Option<u64>,
+        block_time: Option<u64>,
+    ) -> Self {
+        if let Some(block_hash) = block_hash {
             TxStatus {
                 confirmed: true,
                 block_height,
                 block_hash: Some(block_hash.to_string()),
-                block_time: tx_info.blocktime.map(|t| t as u64),
+                block_time,
             }
         } else {
             TxStatus {
@@ -158,12 +174,257 @@ struct TxResponse {
     locktime: u32,
     size: usize,
     weight: usize,
-    /// Fee in satoshis. None when prevout data is unavailable to calculate it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    fee: Option<u64>,
+    /// Fee in satoshis. Esplora clients require this field, so it is 0 when
+    /// the prevout data needed to calculate it is unavailable.
+    fee: u64,
     vin: Vec<TxVin>,
     vout: Vec<TxVout>,
     status: TxStatus,
+}
+
+/// The parts of bitcoind's `getrawtransaction <txid> 2` result that we use.
+///
+/// Everything consensus-relevant is taken from `hex`, the remaining fields
+/// only supply what the serialized transaction does not contain.
+#[derive(Deserialize)]
+struct RpcTx {
+    hex: String,
+    #[serde(default)]
+    vin: Vec<RpcVin>,
+    #[serde(default)]
+    vout: Vec<RpcVout>,
+    /// Only present if bitcoind has the block's undo data
+    #[serde(default, with = "bitcoincore_rpc::bitcoin::amount::serde::as_btc::opt")]
+    fee: Option<Amount>,
+    blockhash: Option<BlockHash>,
+    blocktime: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct RpcVin {
+    #[serde(rename = "scriptSig")]
+    script_sig: Option<RpcScriptSig>,
+    /// Only present if bitcoind has the block's undo data
+    prevout: Option<RpcPrevout>,
+}
+
+#[derive(Deserialize)]
+struct RpcScriptSig {
+    asm: String,
+}
+
+#[derive(Deserialize)]
+struct RpcPrevout {
+    #[serde(with = "bitcoincore_rpc::bitcoin::amount::serde::as_btc")]
+    value: Amount,
+    #[serde(rename = "scriptPubKey")]
+    script_pub_key: RpcScriptPubKey,
+}
+
+#[derive(Deserialize)]
+struct RpcVout {
+    #[serde(rename = "scriptPubKey")]
+    script_pub_key: RpcScriptPubKey,
+}
+
+#[derive(Deserialize)]
+struct RpcScriptPubKey {
+    hex: String,
+    asm: Option<String>,
+    address: Option<String>,
+    #[serde(rename = "type")]
+    type_: Option<String>,
+}
+
+/// Translate bitcoind's script type names to the ones used by esplora
+fn esplora_script_type(bitcoind_type: &str) -> &str {
+    match bitcoind_type {
+        "pubkey" => "p2pk",
+        "pubkeyhash" => "p2pkh",
+        "scripthash" => "p2sh",
+        "witness_v0_keyhash" => "v0_p2wpkh",
+        "witness_v0_scripthash" => "v0_p2wsh",
+        "witness_v1_taproot" => "v1_p2tr",
+        "nulldata" => "op_return",
+        "nonstandard" => "unknown",
+        other => other,
+    }
+}
+
+impl TxPrevout {
+    fn from_rpc(prevout: &RpcPrevout) -> Self {
+        let script = &prevout.script_pub_key;
+        TxPrevout {
+            scriptpubkey: script.hex.clone(),
+            scriptpubkey_asm: script.asm.clone(),
+            scriptpubkey_type: script
+                .type_
+                .as_deref()
+                .map(|t| esplora_script_type(t).to_owned()),
+            scriptpubkey_address: script.address.clone(),
+            value: prevout.value.to_sat(),
+        }
+    }
+
+    /// Fallback for when bitcoind did not supply the prevout: only the fields
+    /// that can be read off the spent output itself are filled in.
+    fn from_tx_out(tx_out: &TxOut) -> Self {
+        TxPrevout {
+            scriptpubkey: hex::encode(tx_out.script_pubkey.as_bytes()),
+            scriptpubkey_asm: None,
+            scriptpubkey_type: None,
+            scriptpubkey_address: None,
+            value: tx_out.value.to_sat(),
+        }
+    }
+}
+
+impl TxResponse {
+    /// Build the esplora transaction object.
+    ///
+    /// `parents` holds the transactions spent by `tx` and is consulted for
+    /// inputs bitcoind did not supply a prevout for. If a prevout cannot be
+    /// found either way it is omitted and the fee is reported as 0.
+    fn new(
+        rpc_tx: &RpcTx,
+        tx: &Transaction,
+        block_height: Option<u64>,
+        parents: &HashMap<Txid, Transaction>,
+    ) -> Self {
+        let vin: Vec<TxVin> = tx
+            .input
+            .iter()
+            .enumerate()
+            .map(|(idx, input)| {
+                let rpc_vin = rpc_tx.vin.get(idx);
+                let is_coinbase = input.previous_output.is_null();
+                let prevout = rpc_vin
+                    .and_then(|vin| vin.prevout.as_ref())
+                    .map(TxPrevout::from_rpc)
+                    .or_else(|| {
+                        parents
+                            .get(&input.previous_output.txid)?
+                            .output
+                            .get(input.previous_output.vout as usize)
+                            .map(TxPrevout::from_tx_out)
+                    });
+                TxVin {
+                    txid: input.previous_output.txid.to_string(),
+                    vout: input.previous_output.vout,
+                    scriptsig: hex::encode(input.script_sig.as_bytes()),
+                    scriptsig_asm: rpc_vin
+                        .and_then(|vin| vin.script_sig.as_ref())
+                        .map(|script_sig| script_sig.asm.clone()),
+                    witness: (!input.witness.is_empty())
+                        .then(|| input.witness.iter().map(hex::encode).collect()),
+                    sequence: input.sequence.0,
+                    prevout,
+                    is_coinbase,
+                }
+            })
+            .collect();
+
+        let vout: Vec<TxVout> = tx
+            .output
+            .iter()
+            .enumerate()
+            .map(|(idx, output)| {
+                let script = rpc_tx.vout.get(idx).map(|vout| &vout.script_pub_key);
+                TxVout {
+                    scriptpubkey: hex::encode(output.script_pubkey.as_bytes()),
+                    scriptpubkey_asm: script.and_then(|s| s.asm.clone()),
+                    scriptpubkey_type: script
+                        .and_then(|s| s.type_.as_deref())
+                        .map(|t| esplora_script_type(t).to_owned()),
+                    scriptpubkey_address: script.and_then(|s| s.address.clone()),
+                    value: output.value.to_sat(),
+                }
+            })
+            .collect();
+
+        let fee = match rpc_tx.fee {
+            Some(fee) => fee.to_sat(),
+            None if tx.is_coinbase() => 0,
+            None => {
+                let input_value = vin
+                    .iter()
+                    .map(|input| input.prevout.as_ref().map(|prevout| prevout.value))
+                    .sum::<Option<u64>>();
+                let output_value = vout.iter().map(|output| output.value).sum::<u64>();
+                match input_value.and_then(|value| value.checked_sub(output_value)) {
+                    Some(fee) => fee,
+                    None => {
+                        warn!(
+                            "Could not determine fee of tx {}, reporting 0",
+                            tx.compute_txid()
+                        );
+                        0
+                    }
+                }
+            }
+        };
+
+        TxResponse {
+            txid: tx.compute_txid().to_string(),
+            version: tx.version.0,
+            locktime: tx.lock_time.to_consensus_u32(),
+            size: tx.total_size(),
+            weight: tx.weight().to_wu() as usize,
+            fee,
+            vin,
+            vout,
+            status: TxStatus::new(rpc_tx.blockhash.as_ref(), block_height, rpc_tx.blocktime),
+        }
+    }
+}
+
+/// Fetch a transaction from bitcoind and convert it to esplora's format
+fn get_tx_response_blocking(
+    rpc: &Client,
+    txid: &Txid,
+) -> Result<TxResponse, bitcoincore_rpc::Error> {
+    // Verbosity 2 includes the fee and the spent outputs for confirmed
+    // transactions (Bitcoin Core 25+, older versions treat it like 1)
+    let rpc_tx: RpcTx = rpc.call(
+        "getrawtransaction",
+        &[serde_json::json!(txid), serde_json::json!(2)],
+    )?;
+    let tx: Transaction = deserialize_hex(&rpc_tx.hex).map_err(|e| {
+        bitcoincore_rpc::Error::ReturnedError(format!("invalid transaction hex: {e}"))
+    })?;
+
+    let block_height = rpc_tx.blockhash.as_ref().and_then(|block_hash| {
+        rpc.get_block_header_info(block_hash)
+            .ok()
+            .map(|info| info.height as u64)
+    });
+
+    // bitcoind leaves out the prevouts of unconfirmed transactions (and of
+    // confirmed ones if it lacks the undo data), look the spent transactions
+    // up ourselves in that case
+    let mut parents = HashMap::new();
+    let mut unavailable_parents = Vec::new();
+    for (idx, input) in tx.input.iter().enumerate() {
+        let parent_txid = input.previous_output.txid;
+        if input.previous_output.is_null()
+            || rpc_tx.vin.get(idx).is_some_and(|vin| vin.prevout.is_some())
+            || parents.contains_key(&parent_txid)
+            || unavailable_parents.contains(&parent_txid)
+        {
+            continue;
+        }
+        match rpc.get_raw_transaction(&parent_txid, None) {
+            Ok(parent) => {
+                parents.insert(parent_txid, parent);
+            }
+            Err(e) => {
+                warn!("Could not fetch {parent_txid} spent by {txid}: {e}");
+                unavailable_parents.push(parent_txid);
+            }
+        }
+    }
+
+    Ok(TxResponse::new(&rpc_tx, &tx, block_height, &parents))
 }
 
 /// Esplora-compatible merkle proof response
@@ -288,6 +549,11 @@ async fn start_main_server(config: Config) -> Result<()> {
             "/api/tx/{txid}",
             "Get transaction information for a specific txid.",
             get(get_transaction),
+        ),
+        RouteInfo::new(
+            "/api/tx/{txid}/raw",
+            "Get the raw transaction as binary data for a specific txid.",
+            get(get_tx_raw),
         ),
         RouteInfo::new(
             "/api/tx/{txid}/status",
@@ -516,101 +782,41 @@ async fn get_transaction(
     match Txid::from_str(&txid) {
         Ok(tx_id) => {
             let rpc = state.rpc.clone();
+            match tokio::task::spawn_blocking(move || get_tx_response_blocking(&rpc, &tx_id)).await
+            {
+                Ok(Ok(response)) => Json(response).into_response(),
+                Ok(Err(e)) => handle_rpc_error(e, "Transaction", &txid).into_response(),
+                Err(e) => handle_task_error(e, "get transaction").into_response(),
+            }
+        }
+        Err(e) => {
+            warn!("Invalid txid: {}: {}", txid, e);
+            (StatusCode::BAD_REQUEST, "Invalid txid").into_response()
+        }
+    }
+}
+
+/// GET /api/tx/{txid}/raw - Get the raw transaction as binary data
+async fn get_tx_raw(State(state): State<AppState>, Path(txid): Path<String>) -> impl IntoResponse {
+    match Txid::from_str(&txid) {
+        Ok(tx_id) => {
+            let rpc = state.rpc.clone();
             match tokio::task::spawn_blocking(move || {
-                let tx_info = rpc.get_raw_transaction_info(&tx_id, None)?;
-                // If transaction is confirmed, also get block height
-                let block_height = if let Some(ref block_hash) = tx_info.blockhash {
-                    rpc.get_block_header_info(block_hash)
-                        .ok()
-                        .map(|info| info.height as u64)
-                } else {
-                    None
-                };
-                Ok::<_, bitcoincore_rpc::Error>((tx_info, block_height))
+                let tx_hex = rpc.get_raw_transaction_hex(&tx_id, None)?;
+                hex::decode(tx_hex).map_err(|e| {
+                    bitcoincore_rpc::Error::ReturnedError(format!("invalid transaction hex: {e}"))
+                })
             })
             .await
             {
-                Ok(Ok((tx_info, block_height))) => {
-                    // Build esplora-compatible response
-                    let status = TxStatus::from_tx_info(&tx_info, block_height);
-
-                    // Build vin array
-                    let vin: Vec<TxVin> = tx_info
-                        .vin
-                        .iter()
-                        .map(|input| {
-                            let is_coinbase = input.coinbase.is_some();
-                            TxVin {
-                                txid: input
-                                    .txid
-                                    .map(|t| t.to_string())
-                                    .unwrap_or_else(|| "0".repeat(64)),
-                                vout: input.vout.unwrap_or(0),
-                                scriptsig: input
-                                    .script_sig
-                                    .as_ref()
-                                    .map(|s| hex::encode(&s.hex))
-                                    .unwrap_or_default(),
-                                scriptsig_asm: input.script_sig.as_ref().map(|s| s.asm.clone()),
-                                witness: input
-                                    .txinwitness
-                                    .as_ref()
-                                    .map(|w| w.iter().map(hex::encode).collect()),
-                                sequence: input.sequence,
-                                prevout: None, // Would require additional RPC calls to fetch
-                                is_coinbase,
-                            }
-                        })
-                        .collect();
-
-                    // Build vout array
-                    let vout: Vec<TxVout> = tx_info
-                        .vout
-                        .iter()
-                        .map(|output| TxVout {
-                            scriptpubkey: hex::encode(&output.script_pub_key.hex),
-                            scriptpubkey_asm: Some(output.script_pub_key.asm.clone()),
-                            scriptpubkey_type: output
-                                .script_pub_key
-                                .type_
-                                .as_ref()
-                                .map(|t| format!("{:?}", t).to_lowercase()),
-                            scriptpubkey_address: output
-                                .script_pub_key
-                                .address
-                                .as_ref()
-                                .map(|a| a.clone().assume_checked().to_string()),
-                            value: output.value.to_sat(),
-                        })
-                        .collect();
-
-                    // Calculate actual weight by deserializing the raw transaction (BIP-141)
-                    let weight = match deserialize::<Transaction>(&tx_info.hex) {
-                        Ok(tx) => tx.weight().to_wu() as usize,
-                        Err(e) => {
-                            warn!(
-                                "Failed to deserialize tx {} for weight calculation: {}. Using vsize approximation.",
-                                tx_info.txid, e
-                            );
-                            tx_info.vsize * 4
-                        }
-                    };
-
-                    let response = TxResponse {
-                        txid: tx_info.txid.to_string(),
-                        version: tx_info.version as i32,
-                        locktime: tx_info.locktime,
-                        size: tx_info.size,
-                        weight,
-                        fee: None, // Would require fetching prevouts to calculate
-                        vin,
-                        vout,
-                        status,
-                    };
-                    Json(response).into_response()
-                }
+                Ok(Ok(bytes)) => (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+                    bytes,
+                )
+                    .into_response(),
                 Ok(Err(e)) => handle_rpc_error(e, "Transaction", &txid).into_response(),
-                Err(e) => handle_task_error(e, "get transaction").into_response(),
+                Err(e) => handle_task_error(e, "get raw transaction").into_response(),
             }
         }
         Err(e) => {
@@ -948,7 +1154,308 @@ async fn fallback() -> impl IntoResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bitcoincore_rpc::bitcoin::consensus::deserialize;
     use std::str::FromStr;
+
+    /// Block 100000
+    const BLOCK_HASH: &str = "000000000003ba27aa200b1cecaad478d2b00432346c3f1f3986da1afd33e506";
+    const BLOCK_HEADER_HEX: &str = "0100000050120119172a610421a6c3011dd330d9df07b63616c2cc1f1cd00200000000006657a9252aacd5c0b2940996ecff952228c3067cc38d4885efb5a4ac4247e9f337221b4d4c86041b0f2b5710";
+    /// Coinbase transaction of block 100000
+    const TXID: &str = "8c14f0db3df150123e6f3dbbf30f8b955a8249b62ac1d1ff16284aefa3d06d87";
+    const TX_HEX: &str = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff08044c86041b020602ffffffff0100f2052a010000004341041b0e8c2567c12536aa13357b79a073dc4444acb83c4ec7a0e2f99dd7457516c5817242da796924ca4e99947d087fedf9ce467cb9f7c6287078f801df276fdf84ac00000000";
+    const UNKNOWN_HASH: &str = "00000000000000000000000000000000000000000000000000000000deadbeef";
+
+    /// Minimal stand-in for bitcoind's JSON-RPC interface: knows one block and
+    /// one transaction and answers everything else like bitcoind does.
+    async fn mock_bitcoind(Json(req): Json<serde_json::Value>) -> impl IntoResponse {
+        let error = |code: i32, message: &str| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "result": null,
+                    "error": { "code": code, "message": message },
+                    "id": req["id"],
+                })),
+            )
+        };
+
+        // Both calls must ask for the non-verbose (hex) form
+        let hex_requested = req["params"][1] == false;
+        let result = match (req["method"].as_str(), req["params"][0].as_str()) {
+            (Some("getblockheader"), Some(BLOCK_HASH)) if hex_requested => BLOCK_HEADER_HEX,
+            (Some("getblockheader"), Some(_)) => return error(-5, "Block not found"),
+            (Some("getrawtransaction"), Some(TXID)) if hex_requested => TX_HEX,
+            (Some("getrawtransaction"), Some(TXID)) if req["params"][1] == 2 => {
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "result": coinbase_rpc_tx(),
+                        "error": null,
+                        "id": req["id"],
+                    })),
+                )
+            }
+            (Some("getrawtransaction"), Some(_)) => {
+                return error(
+                    -5,
+                    "No such mempool or blockchain transaction. Use gettransaction for wallet transactions.",
+                )
+            }
+            _ => return error(-32601, "Method not found"),
+        };
+
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({ "result": result, "error": null, "id": req["id"] })),
+        )
+    }
+
+    /// `getrawtransaction 2` result for the coinbase transaction of block
+    /// 100000, without the block it is in to keep the mock small
+    fn coinbase_rpc_tx() -> serde_json::Value {
+        serde_json::json!({
+            "txid": TXID,
+            "hex": TX_HEX,
+            "vin": [{ "coinbase": "044c86041b020602", "sequence": 4294967295u32 }],
+            "vout": [{
+                "value": 50.0,
+                "n": 0,
+                "scriptPubKey": {
+                    "asm": "041b0e8c2567c12536aa13357b79a073dc4444acb83c4ec7a0e2f99dd7457516c5817242da796924ca4e99947d087fedf9ce467cb9f7c6287078f801df276fdf84 OP_CHECKSIG",
+                    "hex": "41041b0e8c2567c12536aa13357b79a073dc4444acb83c4ec7a0e2f99dd7457516c5817242da796924ca4e99947d087fedf9ce467cb9f7c6287078f801df276fdf84ac",
+                    "type": "pubkey"
+                }
+            }]
+        })
+    }
+
+    /// Round trip a response through esplora-client's deserialization, like a
+    /// client calling `get_tx_info` does
+    fn to_esplora_tx(response: &TxResponse) -> esplora_client::Tx {
+        serde_json::from_str(&serde_json::to_string(response).unwrap()).unwrap()
+    }
+
+    fn fixture_rpc_tx() -> (RpcTx, Transaction) {
+        let rpc_tx: RpcTx = serde_json::from_str(fixtures::GETRAWTRANSACTION_VERBOSITY_2).unwrap();
+        let tx = deserialize_hex(&rpc_tx.hex).unwrap();
+        (rpc_tx, tx)
+    }
+
+    #[test]
+    fn test_tx_response_matches_esplora_client() {
+        let (rpc_tx, tx) = fixture_rpc_tx();
+        let response = TxResponse::new(&rpc_tx, &tx, Some(900_000), &HashMap::new());
+        let esplora_tx = to_esplora_tx(&response);
+
+        assert_eq!(esplora_tx.to_tx(), tx);
+        assert_eq!(esplora_tx.txid, tx.compute_txid());
+        assert_eq!(esplora_tx.size, 473);
+        assert_eq!(esplora_tx.weight, 980);
+        assert_eq!(esplora_tx.fee, 2559);
+        assert_eq!(
+            esplora_tx.status,
+            esplora_client::TxStatus {
+                confirmed: true,
+                block_height: Some(900_000),
+                block_hash: Some(
+                    "000000000000000000010538edbfd2d5b809a33dd83f284aeea41c6d0d96968a"
+                        .parse()
+                        .unwrap()
+                ),
+                block_time: Some(1749188499),
+            }
+        );
+        let prevouts: Vec<_> = esplora_tx
+            .vin
+            .iter()
+            .map(|vin| vin.prevout.as_ref().unwrap().value)
+            .collect();
+        assert_eq!(prevouts, [546, 2_200_692]);
+        assert!(esplora_tx.vin.iter().all(|vin| !vin.is_coinbase));
+
+        // Fields esplora-client does not look at
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["vin"][0]["prevout"]["scriptpubkey_type"], "v1_p2tr");
+        assert_eq!(json["vout"][0]["scriptpubkey_type"], "p2pkh");
+        assert_eq!(
+            json["vout"][0]["scriptpubkey_address"],
+            "16G1xYBbiNG78LSuZdMqp6tux5xvVp9Wxh"
+        );
+    }
+
+    /// bitcoind supplies neither prevouts nor the fee for unconfirmed
+    /// transactions
+    fn without_prevouts(mut rpc_tx: RpcTx) -> RpcTx {
+        rpc_tx.fee = None;
+        rpc_tx.blockhash = None;
+        rpc_tx.blocktime = None;
+        for vin in &mut rpc_tx.vin {
+            vin.prevout = None;
+        }
+        rpc_tx
+    }
+
+    #[test]
+    fn test_tx_response_prevouts_from_parent_transactions() {
+        let (rpc_tx, tx) = fixture_rpc_tx();
+        // Stand-ins for the spent transactions, with the spent outputs in place
+        let parents = tx
+            .input
+            .iter()
+            .zip(&rpc_tx.vin)
+            .map(|(input, rpc_vin)| {
+                let prevout = rpc_vin.prevout.as_ref().unwrap();
+                let spent = TxOut {
+                    value: prevout.value,
+                    script_pubkey: tx.output[1].script_pubkey.clone(),
+                };
+                let mut parent = tx.clone();
+                parent.output = vec![spent; input.previous_output.vout as usize + 1];
+                (input.previous_output.txid, parent)
+            })
+            .collect();
+
+        let response = TxResponse::new(&without_prevouts(rpc_tx), &tx, None, &parents);
+        let esplora_tx = to_esplora_tx(&response);
+
+        assert_eq!(esplora_tx.to_tx(), tx);
+        assert_eq!(esplora_tx.fee, 2559);
+        assert!(!esplora_tx.status.confirmed);
+        assert_eq!(esplora_tx.status.block_height, None);
+        assert_eq!(
+            esplora_tx.vin[1].prevout.as_ref().unwrap().scriptpubkey,
+            tx.output[1].script_pubkey
+        );
+    }
+
+    #[test]
+    fn test_tx_response_without_any_prevout_data() {
+        let (rpc_tx, tx) = fixture_rpc_tx();
+        let response = TxResponse::new(&without_prevouts(rpc_tx), &tx, None, &HashMap::new());
+        let esplora_tx = to_esplora_tx(&response);
+
+        assert_eq!(esplora_tx.to_tx(), tx);
+        assert_eq!(esplora_tx.fee, 0);
+        assert!(esplora_tx.vin.iter().all(|vin| vin.prevout.is_none()));
+    }
+
+    #[tokio::test]
+    async fn test_get_transaction_coinbase() {
+        let state = mock_state().await;
+        let (status, content_type, body) =
+            into_parts(get_transaction(State(state), Path(TXID.to_string())).await).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content_type.as_deref(), Some("application/json"));
+        let esplora_tx: esplora_client::Tx = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            esplora_tx.to_tx(),
+            deserialize_hex::<Transaction>(TX_HEX).unwrap()
+        );
+        assert_eq!(esplora_tx.fee, 0);
+        assert!(esplora_tx.vin[0].is_coinbase);
+        assert_eq!(esplora_tx.vin[0].prevout, None);
+        assert!(!esplora_tx.status.confirmed);
+    }
+
+    #[tokio::test]
+    async fn test_get_transaction_error_statuses() {
+        let state = mock_state().await;
+        let (status, _, _) =
+            into_parts(get_transaction(State(state.clone()), Path(UNKNOWN_HASH.to_string())).await)
+                .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _, _) =
+            into_parts(get_transaction(State(state), Path("abc".to_string())).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    async fn mock_state() -> AppState {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/", post(mock_bitcoind)))
+                .await
+                .unwrap();
+        });
+
+        AppState {
+            rpc: Arc::new(Client::new(&url, Auth::None).unwrap()),
+            routes: Arc::new(vec![]),
+        }
+    }
+
+    async fn into_parts(response: impl IntoResponse) -> (StatusCode, Option<String>, Vec<u8>) {
+        let response = response.into_response();
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .map(|v| v.to_str().unwrap().to_owned());
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, content_type, body.to_vec())
+    }
+
+    #[tokio::test]
+    async fn test_get_tx_raw_returns_binary_transaction() {
+        let state = mock_state().await;
+        let (status, content_type, body) =
+            into_parts(get_tx_raw(State(state), Path(TXID.to_string())).await).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content_type.as_deref(), Some("application/octet-stream"));
+        assert_eq!(body, hex::decode(TX_HEX).unwrap());
+        // This is what esplora-client does with the response body
+        let tx: Transaction = deserialize(&body).unwrap();
+        assert_eq!(tx.compute_txid().to_string(), TXID);
+    }
+
+    #[tokio::test]
+    async fn test_get_tx_raw_unknown_txid_is_not_found() {
+        let state = mock_state().await;
+        let (status, _, _) =
+            into_parts(get_tx_raw(State(state), Path(UNKNOWN_HASH.to_string())).await).await;
+
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_get_tx_raw_invalid_txid_is_bad_request() {
+        let state = mock_state().await;
+        for txid in ["abc", "zz", &TXID[..63], &format!("{TXID}00")] {
+            let (status, _, _) =
+                into_parts(get_tx_raw(State(state.clone()), Path(txid.to_string())).await).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "txid {txid:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_block_header_returns_hex_header() {
+        let state = mock_state().await;
+        let (status, content_type, body) =
+            into_parts(get_block_header(State(state), Path(BLOCK_HASH.to_string())).await).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(content_type.unwrap().starts_with("text/plain"));
+        assert_eq!(body, BLOCK_HEADER_HEX.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn test_get_block_header_error_statuses() {
+        let state = mock_state().await;
+        let (status, _, _) = into_parts(
+            get_block_header(State(state.clone()), Path(UNKNOWN_HASH.to_string())).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _, _) =
+            into_parts(get_block_header(State(state), Path("abc".to_string())).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
 
     #[test]
     fn test_compute_merkle_proof_block_100000() {

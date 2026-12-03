@@ -8,6 +8,11 @@ A lightweight Bitcoin mempool API service that provides compatible endpoints wit
 - `GET /api/blocks/tip/height` - Get current block height
 - `GET /api/block-height/:height` - Get block hash by height
 - `GET /api/block/:hash/raw` - Get raw block data by hash
+- `GET /api/block/:hash/header` - Get the block header by hash (hex)
+
+### Transactions
+- `GET /api/tx/:txid` - Get transaction details by txid (JSON, including the fee and spent outputs)
+- `GET /api/tx/:txid/raw` - Get the raw transaction by txid (binary, requires `txindex=1` for confirmed transactions)
 
 ### Fee Estimation
 - `GET /api/fee-estimates` - Get fee estimates for various confirmation targets (1-1008 blocks)

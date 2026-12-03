@@ -17,3 +17,6 @@ serde_json = "1.0"
 hex = "0.4"
 metrics = "0.24"
 metrics-exporter-prometheus = "0.16"
+
+[dev-dependencies]
+esplora-client = { version = "=0.10.0", default-features = false }
